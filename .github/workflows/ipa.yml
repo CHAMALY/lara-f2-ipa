@@ -46,31 +46,60 @@ jobs:
 
       - name: select xcode
         run: |
-          set -euo pipefail
-          # Newest Xcode on the image that ships an iPhoneOS SDK new enough for
-          # IPHONEOS_DEPLOYMENT_TARGET = 26.0. Picked from disk, not hardcoded,
-          # so the run survives image updates that add or remove Xcode versions.
-          pick=""
-          best=0
+          set -uo pipefail
+
+          echo "--- current developer dir ---"
+          xcode-select -p || true
+          echo "--- Xcode installations ---"
+          ls -1d /Applications/Xcode*.app 2>/dev/null || echo "(none in /Applications)"
+          mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" 2>/dev/null || true
+
+          # Ask each installed Xcode what iPhoneOS SDK it actually carries.
+          # xcrun is authoritative; scraping the SDK directory listing is not
+          # (layout changed across Xcode releases).
+          best_dir=""
+          best_major=0
+          best_sdkver=""
           for app in /Applications/Xcode*.app; do
             [ -d "$app" ] || continue
-            sdkdir="$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"
-            [ -d "$sdkdir" ] || continue
-            major=$(ls "$sdkdir" | sed -n 's/^iPhoneOS\([0-9][0-9]*\)\(\.[0-9.]*\)\?\.sdk$/\1/p' | sort -n | tail -1)
-            [ -n "$major" ] || continue
-            if [ "$major" -gt "$best" ]; then best=$major; pick=$app; fi
+            dev="$app/Contents/Developer"
+            [ -d "$dev" ] || continue
+            sdkver=$(DEVELOPER_DIR="$dev" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]')
+            echo "candidate: $app -> iPhoneOS SDK '${sdkver:-unknown}'"
+            [ -n "${sdkver:-}" ] || continue
+            major="${sdkver%%.*}"
+            case "$major" in (*[!0-9]*|"") continue;; esac
+            if [ "$major" -gt "$best_major" ]; then
+              best_major="$major"; best_dir="$dev"; best_sdkver="$sdkver"
+            fi
           done
-          if [ -z "$pick" ]; then
-            echo "::error::no Xcode with an iPhoneOS SDK found on this runner"
+
+          if [ -z "$best_dir" ]; then
+            echo "--- fallback: use whatever Xcode is already selected ---"
+            best_dir="$(xcode-select -p 2>/dev/null || true)"
+            best_sdkver=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]' || true)
+          fi
+
+          if [ -z "$best_dir" ] || [ ! -d "$best_dir" ]; then
+            echo "::error::no Xcode developer directory available on this runner"
             exit 1
           fi
-          echo "selecting $pick (newest iPhoneOS SDK major: $best)"
-          sudo xcode-select -s "$pick/Contents/Developer"
+
+          echo "selecting $best_dir (iPhoneOS SDK ${best_sdkver:-unknown})"
+          sudo xcode-select -s "$best_dir" || echo "::warning::xcode-select -s failed; continuing with current selection"
           xcodebuild -version
           echo "--- installed SDKs ---"
           xcodebuild -showsdks || true
-          if [ "$best" -lt 26 ]; then
-            echo "::error::iPhoneOS SDK $best is older than the 26.0 deployment target; use the xcode-27 runner"
+
+          sdkver=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]')
+          major="${sdkver%%.*}"
+          echo "iPhoneOS SDK in use: ${sdkver:-unknown}"
+          if [ -z "${sdkver:-}" ]; then
+            echo "::error::xcrun cannot resolve the iphoneos SDK"
+            exit 1
+          fi
+          if [ "${major:-0}" -lt 26 ]; then
+            echo "::error::iPhoneOS SDK $sdkver is older than the 26.0 deployment target; pass runner=xcode-27"
             exit 1
           fi
 
