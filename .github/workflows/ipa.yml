@@ -1,0 +1,190 @@
+name: ipa
+
+# Builds an unsigned/pseudo-signed lara.ipa on Apple silicon macOS runners and
+# leaves it as a downloadable artifact + release asset.
+#
+# Manual: Actions -> ipa -> Run workflow
+# Auto:   any push to a stability/** branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        type: choice
+        options: [Debug, Release]
+        default: Debug
+      make_release:
+        description: "Attach the ipa to a release (downloadable without login)"
+        type: boolean
+        default: true
+      runner:
+        description: "Runner label: xcode-27, macos-26, macos-15"
+        type: string
+        default: xcode-27
+  push:
+    branches:
+      - "stability/**"
+
+permissions:
+  contents: write
+
+# Scoped per event: a push-triggered run must never cancel the dispatched run the
+# shipping script is waiting on (and vice versa).
+concurrency:
+  group: ipa-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: select xcode
+        run: |
+          set -uo pipefail
+
+          echo "--- current developer dir ---"
+          xcode-select -p || true
+          echo "--- Xcode installations ---"
+          ls -1d /Applications/Xcode*.app 2>/dev/null || echo "(none in /Applications)"
+          mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" 2>/dev/null || true
+
+          # Ask each installed Xcode what iPhoneOS SDK it actually carries.
+          # xcrun is authoritative; scraping the SDK directory listing is not
+          # (layout changed across Xcode releases).
+          best_dir=""
+          best_major=0
+          best_sdkver=""
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            dev="$app/Contents/Developer"
+            [ -d "$dev" ] || continue
+            sdkver=$(DEVELOPER_DIR="$dev" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]')
+            echo "candidate: $app -> iPhoneOS SDK '${sdkver:-unknown}'"
+            [ -n "${sdkver:-}" ] || continue
+            major="${sdkver%%.*}"
+            case "$major" in (*[!0-9]*|"") continue;; esac
+            if [ "$major" -gt "$best_major" ]; then
+              best_major="$major"; best_dir="$dev"; best_sdkver="$sdkver"
+            fi
+          done
+
+          if [ -z "$best_dir" ]; then
+            echo "--- fallback: use whatever Xcode is already selected ---"
+            best_dir="$(xcode-select -p 2>/dev/null || true)"
+            best_sdkver=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]' || true)
+          fi
+
+          if [ -z "$best_dir" ] || [ ! -d "$best_dir" ]; then
+            echo "::error::no Xcode developer directory available on this runner"
+            exit 1
+          fi
+
+          echo "selecting $best_dir (iPhoneOS SDK ${best_sdkver:-unknown})"
+          sudo xcode-select -s "$best_dir" || echo "::warning::xcode-select -s failed; continuing with current selection"
+          xcodebuild -version
+          echo "--- installed SDKs ---"
+          xcodebuild -showsdks || true
+
+          sdkver=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null | head -1 | tr -d '[:space:]')
+          major="${sdkver%%.*}"
+          echo "iPhoneOS SDK in use: ${sdkver:-unknown}"
+          if [ -z "${sdkver:-}" ]; then
+            echo "::error::xcrun cannot resolve the iphoneos SDK"
+            exit 1
+          fi
+          if [ "${major:-0}" -lt 26 ]; then
+            echo "::error::iPhoneOS SDK $sdkver is older than the 26.0 deployment target; pass runner=xcode-27"
+            exit 1
+          fi
+
+      - name: verify project and scheme
+        run: |
+          set -euo pipefail
+          xcodebuild -list -project lara.xcodeproj
+          xcodebuild -list -json -project lara.xcodeproj | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          p = d.get("project", {})
+          schemes = p.get("schemes") or []
+          print("schemes:", schemes)
+          if "lara" not in schemes:
+              sys.exit("scheme \"lara\" is not shared/visible to xcodebuild")
+          '
+
+      - name: install ldid + formatter
+        run: |
+          set -uo pipefail
+          brew install xcbeautify || echo "::warning::xcbeautify unavailable, falling back to raw log"
+          # ldid has moved around in Homebrew; try every known path but never
+          # abort the job, because build_ipa.sh can fall back to codesign.
+          if ! command -v ldid >/dev/null 2>&1; then brew install ldid || true; fi
+          if ! command -v ldid >/dev/null 2>&1; then brew install ProcursusTeam/ldid/ldid || true; fi
+          if command -v ldid >/dev/null 2>&1; then
+            echo "ldid: $(command -v ldid)"
+          else
+            echo "::warning::ldid unavailable - will pseudo-sign with codesign (ad-hoc) instead"
+            command -v codesign
+          fi
+
+      - name: verify signed-profile tooling (network-free)
+        run: python3 scripts/verify_profile.py --self-test
+
+      - name: build ipa
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+        run: |
+          chmod +x scripts/build_ipa.sh
+          ./scripts/build_ipa.sh
+
+      - name: summarise
+        if: always()
+        run: |
+          if [ -f build/lara.ipa ]; then
+            {
+              echo "### lara.ipa built"
+              echo ""
+              echo "| sha256 | size |"
+              echo "|---|---|"
+              echo "| \`$(shasum -a 256 build/lara.ipa | cut -d' ' -f1)\` | $(du -h build/lara.ipa | cut -f1) |"
+              echo ""
+              echo "Commit: \`${GITHUB_SHA}\`  Config: \`${{ inputs.configuration || 'Debug' }}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### build produced no ipa" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lara-ipa-${{ github.sha }}
+          path: build/lara.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log-${{ github.sha }}
+          path: build/xcodebuild.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: attach to release
+        if: success() && (inputs.make_release || github.event_name == 'push')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="ipa-$(git rev-parse --short HEAD)"
+          notes="unsigned lara.ipa from ${GITHUB_SHA} (${{ inputs.configuration || 'Debug' }})"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "lara.ipa $tag" --notes "$notes" --prerelease
+          gh release upload "$tag" build/lara.ipa --clobber
+          echo "release asset: ${{ github.server_url }}/${{ github.repository }}/releases/download/$tag/lara.ipa"
